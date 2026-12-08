@@ -1,1 +1,0 @@
-obj-$(CONFIG_COMPONENT_FILTER_LPF) += lpf.o
