@@ -13,55 +13,37 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import java.io.IOException
-import java.io.InputStream
-import java.io.OutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import java.util.ArrayDeque
+import java.util.Calendar
 import java.util.UUID
 import java.util.concurrent.Executors
 
-data class HmiState(
-    val status: String = "未连接",
-    val connected: Boolean = false,
-    val scanning: Boolean = false,
-    val devices: List<BtDevice> = emptyList(),
-    val attitudeValid: Boolean = false,
-    val roll: Float = 0f,
-    val pitch: Float = 0f,
-    val yaw: Float = 0f,
-    val led: Boolean = false,
-    val buzzer: Boolean = false,
-)
-
-data class BtDevice(val name: String, val address: String)
-
 /**
- * HC-04 经典蓝牙 SPP。载荷就是 robot/demo/bt_config.h 里的 bt_cmd_t / bt_report_t，小端无填充。
- * 蜂鸣器按住时每 200 ms 重发整份命令。
+ * Classic Bluetooth SPP. The payload is Modbus RTU, the same map as example_Modbus.
+ * A serial adapter between the phone and the controller must be 115200 8N1.
  */
 class HmiLink(private val context: Context) {
     private val sppUuid: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
-    private val writer = Executors.newSingleThreadExecutor()
     private val adapter: BluetoothAdapter? =
         context.getSystemService(BluetoothManager::class.java)?.adapter
+    private val modbus = ModbusLink()
+    private val jobs = ArrayDeque<() -> Unit>()
+    private val jobLock = Any()
 
     private var listener: ((HmiState) -> Unit)? = null
     private var state = HmiState()
     private var socket: BluetoothSocket? = null
-    @Volatile
-    private var output: OutputStream? = null
-    private var readerRunning = false
 
-    private val beat = object : Runnable {
-        override fun run() {
-            if (state.buzzer && state.connected) {
-                sendCmd()
-                main.postDelayed(this, 200)
-            }
-        }
-    }
+    @Volatile
+    private var pollRunning = false
+
+    @Volatile
+    var slaveId: Int = 1
+
+    @Volatile
+    var axisCount: Int = 6
 
     private val found = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
@@ -70,7 +52,7 @@ class HmiLink(private val context: Context) {
                     val device = intent.device() ?: return
                     addDevice(device)
                 }
-                BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> publish(state.copy(scanning = false))
+                BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> edit { it.copy(scanning = false) }
             }
         }
     }
@@ -81,27 +63,34 @@ class HmiLink(private val context: Context) {
     }
 
     fun showStatus(text: String) {
-        publish(state.copy(status = text, scanning = false))
+        edit { it.copy(status = text, scanning = false) }
     }
 
     fun close() {
-        main.removeCallbacks(beat)
-        stopScan()
         disconnect()
-        writer.shutdownNow()
         io.shutdownNow()
+    }
+
+    fun setSlave(id: Int) {
+        slaveId = id.coerceIn(1, 247)
+        edit { it.copy(slaveId = slaveId) }
+    }
+
+    fun setAxes(count: Int) {
+        axisCount = count.coerceIn(1, AXIS_NAMES.size)
+        edit { it.copy(axisCount = axisCount, axes = defaultAxes(axisCount, it.axes)) }
     }
 
     @SuppressLint("MissingPermission")
     fun startScan() {
         val radio = adapter
         if (radio == null || !radio.isEnabled) {
-            publish(state.copy(status = "请先打开手机蓝牙", scanning = false))
+            edit { it.copy(status = "请先打开手机蓝牙", scanning = false) }
             return
         }
         stopScan()
         val devices = radio.bondedDevices.map { it.toBtDevice() }
-        publish(state.copy(status = "正在扫描", scanning = true, devices = devices))
+        edit { it.copy(status = "正在扫描", scanning = true, devices = devices) }
         val filter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_FOUND)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
@@ -115,7 +104,7 @@ class HmiLink(private val context: Context) {
             radio.startDiscovery()
         } catch (_: SecurityException) {
             stopScan()
-            publish(state.copy(status = "没有蓝牙权限", scanning = false))
+            edit { it.copy(status = "没有蓝牙权限", scanning = false) }
         }
     }
 
@@ -129,19 +118,17 @@ class HmiLink(private val context: Context) {
             context.unregisterReceiver(found)
         } catch (_: IllegalArgumentException) {
         }
-        if (state.scanning) {
-            publish(state.copy(scanning = false))
-        }
+        if (state.scanning) edit { it.copy(scanning = false) }
     }
 
     fun connect(device: BtDevice) {
         stopScan()
         disconnect()
-        publish(state.copy(status = "正在连接 ${device.name}", connected = false))
+        edit { it.copy(status = "正在连接 ${device.name}", connected = false) }
         io.execute {
             val radio = adapter
             if (radio == null) {
-                publish(state.copy(status = "这台手机没有蓝牙"))
+                edit { it.copy(status = "这台手机没有蓝牙") }
                 return@execute
             }
             try {
@@ -151,120 +138,219 @@ class HmiLink(private val context: Context) {
                 val link = openSocket(remote)
                 link.connect()
                 socket = link
-                output = link.outputStream
-                publish(state.copy(status = "已连接 ${device.name}", connected = true))
-                readLoop(link.inputStream)
-            } catch (error: IOException) {
+                modbus.attach(link.inputStream, link.outputStream)
+                edit { it.copy(status = "已连接 ${device.name}", connected = true) }
+                note("已连接 ${device.name}")
+                pollLoop()
+            } catch (_: IOException) {
                 disconnect()
-                publish(state.copy(status = "连接失败", connected = false))
+                edit { it.copy(status = "连接失败", connected = false) }
+            } catch (_: SecurityException) {
+                disconnect()
+                edit { it.copy(status = "没有蓝牙权限", connected = false) }
             }
         }
     }
 
     fun disconnect() {
-        readerRunning = false
-        main.removeCallbacks(beat)
+        val active = pollRunning || socket != null
+        pollRunning = false
         val link = socket
         socket = null
-        output = null
+        modbus.attach(null, null)
         try {
             link?.close()
         } catch (_: IOException) {
         }
-        if (state.connected || state.buzzer) {
-            publish(state.copy(status = "未连接", connected = false, buzzer = false, attitudeValid = false))
+        if (active) {
+            edit { it.copy(status = "未连接", connected = false) }
         }
     }
 
-    fun setBuzzer(on: Boolean) {
-        if (!state.connected) {
-            return
-        }
-        main.removeCallbacks(beat)
-        publish(state.copy(buzzer = on))
-        sendCmd()
-        if (on) {
-            main.postDelayed(beat, 200)
+    fun gout(group: Int, bit: Int, on: Boolean) {
+        enqueue {
+            val address = (if (group == 1) COIL_GOUT1 else COIL_GOUT2) + bit
+            modbus.writeCoil(slaveId, address, on)
+            edit { current ->
+                val bank = (if (group == 1) current.gout else current.gout2).toMutableList()
+                if (bit in bank.indices) bank[bit] = if (on) 1 else 0
+                if (group == 1) current.copy(gout = bank) else current.copy(gout2 = bank)
+            }
+            note("FC05 线圈 $address ← ${if (on) 1 else 0}")
         }
     }
 
-    fun setLed(on: Boolean) {
-        if (!state.connected) {
-            return
+    fun analogOut(channel: Int, volts: Float) {
+        enqueue {
+            val raw = Modbus.daRaw(volts)
+            modbus.writeRegisters(slaveId, HD_DA + channel, intArrayOf(raw))
+            edit { current ->
+                val next = current.da.toMutableList()
+                if (channel in next.indices) next[channel] = volts.coerceIn(-10f, 10f)
+                current.copy(da = next)
+            }
+            note("FC16 保持 ${HD_DA + channel} ← DA${channel + 1} ${"%.2f".format(volts)}V")
         }
-        publish(state.copy(led = on))
-        sendCmd()
     }
 
-    private fun sendCmd() {
-        /* 与 bt_cmd_t 成员顺序一致：buzzer, led */
-        val payload = byteArrayOf(
-            if (state.buzzer) 1 else 0,
-            if (state.led) 1 else 0,
-        )
-        val frame = ByteArray(4 + payload.size)
-        frame[0] = SOF.toByte()
-        frame[1] = TYPE_CMD.toByte()
-        frame[2] = payload.size.toByte()
-        payload.copyInto(frame, 3)
-        frame[3 + payload.size] = xor(TYPE_CMD, payload).toByte()
-        write(frame)
+    fun feed(percent: Float) {
+        enqueue {
+            val ratio = (percent / 100f).coerceIn(0f, 0.999f)
+            val (lo, hi) = Modbus.floatToRegs(ratio)
+            modbus.writeRegisters(slaveId, HD_FEED, intArrayOf(lo, hi))
+            edit { it.copy(feed = ratio * 100f) }
+            note("FC16 保持 1 ← 进给 ${"%.0f".format(percent)}%")
+        }
     }
 
-    private fun write(bytes: ByteArray) {
-        writer.execute {
+    fun clearTrace() {
+        edit { it.copy(trace = emptyList()) }
+    }
+
+    private fun enqueue(block: () -> Unit) {
+        synchronized(jobLock) { jobs.add(block) }
+    }
+
+    private fun nextJob(): (() -> Unit)? {
+        return synchronized(jobLock) {
+            if (jobs.isEmpty()) null else jobs.removeFirst()
+        }
+    }
+
+    private fun hasJob(): Boolean = synchronized(jobLock) { jobs.isNotEmpty() }
+
+    private fun pollLoop() {
+        pollRunning = true
+        var fails = 0
+        while (pollRunning) {
+            val job = nextJob()
             try {
-                val out = output ?: return@execute
-                out.write(bytes)
-                out.flush()
-            } catch (_: IOException) {
-                main.post { disconnect() }
-            }
-        }
-    }
-
-    private fun readLoop(input: InputStream) {
-        readerRunning = true
-        val parser = RxParser()
-        val buffer = ByteArray(128)
-        try {
-            while (readerRunning) {
-                val count = input.read(buffer)
-                if (count < 0) {
-                    break
+                if (job != null) job() else scanPass()
+                fails = 0
+            } catch (error: Exception) {
+                if (!pollRunning) return
+                fails += 1
+                note(error.message ?: "通信失败")
+                if (fails >= 6) {
+                    note("通信中断")
+                    disconnect()
+                    return
                 }
-                parser.push(buffer, count) { applyTelemetry(it) }
             }
-        } catch (_: IOException) {
-        }
-        main.post {
-            if (readerRunning || state.connected) {
-                disconnect()
+            if (pollRunning && job == null) {
+                try {
+                    Thread.sleep(20)
+                } catch (_: InterruptedException) {
+                    return
+                }
             }
         }
     }
 
-    private fun applyTelemetry(sample: Telemetry) {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            main.post { applyTelemetry(sample) }
-            return
+    private fun scanPass() {
+        val count = axisCount
+        val slave = slaveId
+        for (axis in 0 until count) {
+            if (hasJob() || !pollRunning) return
+            val words = modbus.readRegisters(slave, 4, IN_ENCP + axis * 2, 2)
+            val position = Modbus.i32(words[0], words[1])
+            edit { current ->
+                val axes = defaultAxes(count, current.axes).toMutableList()
+                axes[axis] = axes[axis].copy(pos = position)
+                current.copy(axes = axes, axisCount = count)
+            }
         }
-        publish(
-            state.copy(
-                attitudeValid = sample.valid,
-                roll = sample.roll,
-                pitch = sample.pitch,
-                yaw = sample.yaw,
+        var index = 0
+        while (index < count) {
+            if (hasJob() || !pollRunning) return
+            val take = if (index + 1 < count) 2 else 1
+            val words = modbus.readRegisters(slave, 4, IN_ERROR + index, take)
+            val start = index
+            edit { current ->
+                val axes = defaultAxes(count, current.axes).toMutableList()
+                words.forEachIndexed { offset, code ->
+                    val at = start + offset
+                    if (at < axes.size) axes[at] = axes[at].copy(error = code)
+                }
+                current.copy(axes = axes, alarm = alarmText(axes))
+            }
+            index += take
+        }
+        if (hasJob() || !pollRunning) return
+        val ad = modbus.readRegisters(slave, 4, IN_AD, 2)
+        edit { it.copy(ad = listOf(Modbus.adVolts(ad[0]), Modbus.adVolts(ad[1]))) }
+        if (hasJob() || !pollRunning) return
+        val feedWords = modbus.readRegisters(slave, 3, HD_FEED, 2)
+        val feed = Modbus.floatFromRegs(feedWords[0], feedWords[1]) * 100f
+        val da = modbus.readRegisters(slave, 3, HD_DA, 2)
+        edit {
+            it.copy(
+                feed = if (feed.isFinite()) feed else 0f,
+                da = listOf(Modbus.daVolts(da[0]), Modbus.daVolts(da[1])),
             )
+        }
+        if (hasJob() || !pollRunning) return
+        val gin = closedBits(modbus.readBits(slave, 2, DI_GIN1, 16))
+        val gin2 = closedBits(modbus.readBits(slave, 2, DI_GIN2, 16))
+        val gout = modbus.readBits(slave, 1, COIL_GOUT1, 16).toList()
+        val gout2 = modbus.readBits(slave, 1, COIL_GOUT2, 16).toList()
+        edit { it.copy(gin = gin, gin2 = gin2, gout = gout, gout2 = gout2) }
+        if (hasJob() || !pollRunning) return
+        val aio = readAio(slave, count)
+        edit { current ->
+            val axes = defaultAxes(count, current.axes)
+            val rows = unpackAio(aio, count)
+            current.copy(axes = axes.mapIndexed { i, axis -> axis.copy(aio = rows[i]) })
+        }
+        edit { current ->
+            val x = current.axes.getOrNull(0)?.pos ?: 0
+            val y = current.axes.getOrNull(1)?.pos ?: 0
+            val last = current.trace.lastOrNull()
+            val trace = if (last == null || kotlin.math.abs(last.x - x) + kotlin.math.abs(last.y - y) >= 1) {
+                (current.trace + TracePoint(x, y)).takeLast(300)
+            } else {
+                current.trace
+            }
+            current.copy(trace = trace, alarm = alarmText(current.axes))
+        }
+    }
+
+    private fun readAio(slave: Int, count: Int): IntArray {
+        val total = count * 7
+        val bits = IntArray(total)
+        var filled = 0
+        var address = DI_AIO
+        while (filled < total) {
+            val take = minOf(16, total - filled)
+            val part = modbus.readBits(slave, 2, address, take)
+            part.copyInto(bits, filled)
+            filled += take
+            address += take
+        }
+        return bits
+    }
+
+    private fun note(text: String) {
+        val line = "${stamp()}  $text"
+        edit { it.copy(log = (it.log + line).takeLast(40)) }
+    }
+
+    private fun stamp(): String {
+        val calendar = Calendar.getInstance()
+        return "%02d:%02d:%02d".format(
+            calendar.get(Calendar.HOUR_OF_DAY),
+            calendar.get(Calendar.MINUTE),
+            calendar.get(Calendar.SECOND),
         )
     }
 
-    private fun xor(type: Int, payload: ByteArray): Int {
-        var value = type xor payload.size
-        for (byte in payload) {
-            value = value xor (byte.toInt() and 0xFF)
+    private fun edit(block: (HmiState) -> HmiState) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            state = block(state)
+            listener?.invoke(state)
+        } else {
+            main.post { edit(block) }
         }
-        return value and 0xFF
     }
 
     @SuppressLint("MissingPermission")
@@ -279,18 +365,9 @@ class HmiLink(private val context: Context) {
     @SuppressLint("MissingPermission")
     private fun addDevice(device: BluetoothDevice) {
         val item = device.toBtDevice()
-        if (state.devices.any { it.address == item.address }) {
-            return
-        }
-        publish(state.copy(devices = state.devices + item))
-    }
-
-    private fun publish(next: HmiState) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            state = next
-            listener?.invoke(next)
-        } else {
-            main.post { publish(next) }
+        edit { current ->
+            if (current.devices.any { it.address == item.address }) current
+            else current.copy(devices = current.devices + item)
         }
     }
 
@@ -307,74 +384,5 @@ class HmiLink(private val context: Context) {
     private fun BluetoothDevice.toBtDevice(): BtDevice {
         val label = name?.takeIf { it.isNotBlank() } ?: "未命名设备"
         return BtDevice(label, address)
-    }
-}
-
-private const val SOF = 0xA5
-private const val TYPE_REPORT = 0x01
-private const val TYPE_CMD = 0x02
-private const val REPORT_SIZE = 15
-
-private data class Telemetry(
-    val valid: Boolean,
-    val roll: Float,
-    val pitch: Float,
-    val yaw: Float,
-    val led: Boolean,
-)
-
-/* 与 bt_report_t 成员顺序一致：valid, roll_deg, pitch_deg, yaw_deg, led, buzzer */
-private class RxParser {
-    private var state = 0
-    private var type = 0
-    private var length = 0
-    private var index = 0
-    private var sum = 0
-    private val payload = ByteArray(32)
-
-    fun push(data: ByteArray, count: Int, onReport: (Telemetry) -> Unit) {
-        for (offset in 0 until count) {
-            val byte = data[offset].toInt() and 0xFF
-            when (state) {
-                0 -> if (byte == SOF) state = 1
-                1 -> {
-                    type = byte
-                    sum = byte
-                    state = 2
-                }
-                2 -> {
-                    length = byte
-                    sum = sum xor byte
-                    index = 0
-                    state = when {
-                        byte == 0 -> 4
-                        byte <= payload.size -> 3
-                        else -> 0
-                    }
-                }
-                3 -> {
-                    payload[index++] = byte.toByte()
-                    sum = sum xor byte
-                    if (index >= length) state = 4
-                }
-                else -> {
-                    if (byte == (sum and 0xFF) && type == TYPE_REPORT && length == REPORT_SIZE) {
-                        decode(payload)?.let(onReport)
-                    }
-                    state = 0
-                }
-            }
-        }
-    }
-
-    private fun decode(raw: ByteArray): Telemetry? {
-        val view = ByteBuffer.wrap(raw, 0, REPORT_SIZE).order(ByteOrder.LITTLE_ENDIAN)
-        val valid = view.get().toInt() and 0xFF
-        val roll = view.float
-        val pitch = view.float
-        val yaw = view.float
-        val led = view.get().toInt() and 0xFF
-        view.get()
-        return Telemetry(valid != 0, roll, pitch, yaw, led != 0)
     }
 }
