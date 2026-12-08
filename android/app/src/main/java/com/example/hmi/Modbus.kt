@@ -147,7 +147,7 @@ object Modbus {
 
 /**
  * Modbus RTU on the Bluetooth SPP stream.
- * example_Modbus puts the controller in slave mode at 115200 8N1.
+ * The controller slave image is Modbus RTU at 115200 8N1.
  * Holding and input registers are read one or two at a time.
  */
 class ModbusLink {

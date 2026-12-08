@@ -23,7 +23,6 @@ data class HmiState(
     val da: List<Float> = listOf(0f, 0f),
     val feed: Float = 0f,
     val alarm: String = "无报警",
-    val workId: Int = 0,
 )
 
 const val AXIS_COUNT = 6
@@ -49,8 +48,7 @@ private val ERROR_BITS = listOf(
     15 to "指令位置",
 )
 
-// Built-in Modbus map. User registers below come from example_all, which
-// starts at S_*_USER_START (2000) and runs axis configuration plus the X-axis move.
+// Built-in slave map. PDU addresses start at 1. The example user area at 2000 is not used.
 const val IN_ENCP = 1
 const val IN_ERROR = 33
 const val IN_AD = 49
@@ -59,16 +57,6 @@ const val HD_DA = 3
 const val COIL_GOUT1 = 1
 const val DI_GIN1 = 1
 const val DI_AIO = 33
-const val HD_TASK_CFG = 2000
-const val HD_TASK_MOVE = 2001
-const val IN_WORK = 2000
-
-fun workLabel(id: Int): String = when (id) {
-    0 -> "空闲"
-    1 -> "轴配置"
-    2 -> "点位运动"
-    else -> "任务 $id"
-}
 
 fun defaultAxes(previous: List<AxisReading> = emptyList()): List<AxisReading> {
     return List(AXIS_COUNT) { index ->

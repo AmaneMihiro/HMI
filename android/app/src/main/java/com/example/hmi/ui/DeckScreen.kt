@@ -43,7 +43,6 @@ import com.example.hmi.AIO_NAMES
 import com.example.hmi.HmiLink
 import com.example.hmi.HmiState
 import com.example.hmi.errorText
-import com.example.hmi.workLabel
 import com.example.hmi.ui.theme.DeckAlarm
 import com.example.hmi.ui.theme.DeckBar
 import com.example.hmi.ui.theme.DeckBarInk
@@ -146,7 +145,6 @@ private fun AxisPage(state: HmiState, link: HmiLink) {
         state.axes.forEach { axis ->
             AxisRow(axis.name, if (state.connected) axis.pos.toString() else "—", errorText(axis.error))
         }
-        TaskRow(state, link)
         CommitRow(
             label = "倍率",
             value = state.feed,
@@ -304,48 +302,6 @@ private fun AxisRow(name: String, position: String, error: String) {
         }
     }
     Rule()
-}
-
-@Composable
-private fun TaskRow(state: HmiState, link: HmiLink) {
-    Text(
-        workLabel(state.workId),
-        color = if (state.workId == 0) DeckMuted else DeckInk,
-        fontSize = 15.sp,
-        fontWeight = FontWeight.Medium,
-        modifier = Modifier.padding(top = 14.dp, bottom = 8.dp),
-    )
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        TaskKey("配置", state.connected, state.workId == 1, Modifier.weight(1f)) { link.startTask(true) }
-        TaskKey("点位", state.connected, state.workId == 2, Modifier.weight(1f)) { link.startTask(false) }
-        TaskKey("停止", state.connected && state.workId != 0, false, Modifier.weight(1f)) { link.stopTask() }
-    }
-    Rule()
-}
-
-@Composable
-private fun TaskKey(
-    label: String,
-    enabled: Boolean,
-    active: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    Text(
-        label,
-        color = when {
-            !enabled -> DeckMuted
-            active -> DeckOn
-            else -> DeckInk
-        },
-        fontSize = 16.sp,
-        fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
-        textAlign = TextAlign.Center,
-        modifier = modifier
-            .background(DeckField)
-            .clickable(enabled, onClick = onClick)
-            .padding(vertical = 12.dp),
-    )
 }
 
 @Composable

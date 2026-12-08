@@ -19,7 +19,7 @@ import java.util.concurrent.Executors
 
 /**
  * Classic Bluetooth SPP carrying Modbus RTU.
- * The serial adapter on the controller must be 115200 8N1, as in example_Modbus.
+ * The serial adapter must be 115200 8N1. The controller is the Modbus slave.
  */
 class HmiLink(private val context: Context) {
     private val sppUuid: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
@@ -40,10 +40,6 @@ class HmiLink(private val context: Context) {
 
     @Volatile
     var slaveId: Int = 1
-
-    // example_all only notices a holding-register change, and a stop write does not
-    // update the firmware shadow. Alternate two nonzero values so the task can start again.
-    private val taskToken = intArrayOf(0, 0)
 
     private val found = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
@@ -194,42 +190,6 @@ class HmiLink(private val context: Context) {
         }
     }
 
-    fun startTask(configure: Boolean) {
-        enqueue {
-            val address = if (configure) HD_TASK_CFG else HD_TASK_MOVE
-            val id = if (configure) 1 else 2
-            val slot = if (configure) 0 else 1
-            taskToken[slot] = if (taskToken[slot] == 1) 2 else 1
-            modbus.writeRegisters(slaveId, address, intArrayOf(taskToken[slot]))
-            val work = modbus.readRegisters(slaveId, 4, IN_WORK, 1)[0]
-            edit {
-                it.copy(
-                    workId = work,
-                    hint = if (work == id) "已进入${workLabel(work)}" else "控制器未切换任务",
-                )
-            }
-        }
-    }
-
-    fun stopTask() {
-        enqueue {
-            val work = modbus.readRegisters(slaveId, 4, IN_WORK, 1)[0]
-            val address = when (work) {
-                1 -> HD_TASK_CFG
-                2 -> HD_TASK_MOVE
-                else -> null
-            }
-            if (address != null) modbus.writeRegisters(slaveId, address, intArrayOf(0))
-            val now = modbus.readRegisters(slaveId, 4, IN_WORK, 1)[0]
-            edit {
-                it.copy(
-                    workId = now,
-                    hint = if (now == 0) "任务已停" else "任务收尾中",
-                )
-            }
-        }
-    }
-
     private fun enqueue(block: () -> Unit) {
         synchronized(jobLock) { jobs.add(block) }
     }
@@ -322,9 +282,6 @@ class HmiLink(private val context: Context) {
             val axes = defaultAxes(current.axes).mapIndexed { i, axis -> axis.copy(aio = rows[i]) }
             current.copy(axes = axes, alarm = alarmText(axes))
         }
-        if (hasJob() || !pollRunning) return
-        val work = modbus.readRegisters(slave, 4, IN_WORK, 1)[0]
-        edit { it.copy(workId = work) }
     }
 
     private fun readAio(slave: Int): IntArray {

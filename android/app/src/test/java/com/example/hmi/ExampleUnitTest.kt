@@ -41,16 +41,6 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun exampleTaskIdsMatchUserRegisters() {
-        assertEquals(2000, HD_TASK_CFG)
-        assertEquals(2001, HD_TASK_MOVE)
-        assertEquals(2000, IN_WORK)
-        assertEquals("空闲", workLabel(0))
-        assertEquals("轴配置", workLabel(1))
-        assertEquals("点位运动", workLabel(2))
-    }
-
-    @Test
     fun alarmNamesFollowErrorBits() {
         assertEquals("X 急停 伺服报警", alarmText(listOf(AxisReading("X", error = (1 shl 4) or (1 shl 6)))))
         assertEquals("无报警", alarmText(defaultAxes()))
